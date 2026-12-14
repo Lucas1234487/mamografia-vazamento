@@ -4,7 +4,7 @@ from mamografia.auditoria import (
     auditar,
     carregar_descricoes,
     extrair_paciente,
-    teste_oficial_sem_vazamento,
+    filtrar_teste_sem_vazamento,
 )
 
 
@@ -67,7 +67,7 @@ def test_auditoria_por_tipo(pasta_csv):
     assert auditar(df, tipo="calc")["pacientes_em_comum"] == 1
 
 
-def test_teste_oficial_sem_vazamento_remove_pacientes_do_treino(pasta_csv):
-    limpo = teste_oficial_sem_vazamento(carregar_descricoes(pasta_csv))
+def test_filtro_remove_pacientes_do_treino(pasta_csv):
+    limpo = filtrar_teste_sem_vazamento(carregar_descricoes(pasta_csv))
     assert set(limpo["paciente"]) == {"P_00004", "P_00007"}
     assert set(limpo["conjunto_oficial"]) == {"teste"}
