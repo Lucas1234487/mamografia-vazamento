@@ -1,4 +1,8 @@
 numpy
 pandas
 scikit-learn
+torch
+torchvision
+pillow
+matplotlib
 pytest
