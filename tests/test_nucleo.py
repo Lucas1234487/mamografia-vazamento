@@ -33,9 +33,11 @@ def test_mapear_jpeg_acha_um_arquivo_existente_por_linha(df_mapeado):
 def test_mapear_jpeg_escolhe_o_recorte_e_nao_a_mascara(df_mapeado):
     from PIL import Image
 
+    # na fixture o recorte é 2-1.jpg e a máscara 1-2.jpg, na mesma pasta
+    assert df_mapeado["caminho_jpeg"].str.endswith("2-1.jpg").all()
     for c in df_mapeado["caminho_jpeg"]:
-        valores = np.unique(np.asarray(Image.open(c).convert("L")))
-        assert len(valores) > 10, f"{c} parece máscara binária"
+        a = np.asarray(Image.open(c).convert("L"))
+        assert ((a < 20) | (a > 235)).mean() < 0.9, f"{c} parece máscara"
 
 
 def test_mapear_jpeg_usa_dicom_info_quando_existe(tmp_path):
@@ -126,11 +128,12 @@ def test_treinar_guarda_melhor_modelo_e_historico(df_mapeado, tmp_path):
     assert h["melhor_epoca"] == int(np.argmax(h["auc_val"])) + 1
 
 
-def test_parada_antecipada(df_mapeado, tmp_path):
-    nucleo.semear(0)
+def test_parada_antecipada(df_mapeado, tmp_path, monkeypatch):
+    # AUC de validação travada em 0.5: melhora na época 1 e nunca mais
+    monkeypatch.setattr(nucleo, "auc", lambda y, p: 0.5)
     m = nucleo.criar_modelo(pre_treinado=False)
     dl_tr, dl_va = _carregadores(df_mapeado)
     h = nucleo.treinar(m, dl_tr, dl_va, epocas=50, dispositivo="cpu",
-                       caminho_melhor=str(tmp_path / "m.pt"), paciencia=1, lr=0.0)
-    # com lr=0 a AUC de validação não melhora: para logo depois da paciência
-    assert len(h["auc_val"]) <= 3
+                       caminho_melhor=str(tmp_path / "m.pt"), paciencia=2)
+    assert len(h["auc_val"]) == 3
+    assert h["melhor_epoca"] == 1
