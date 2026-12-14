@@ -1,61 +1,136 @@
-"""Critérios de pronto do núcleo (EXERCICIOS.md). Ficam pulados até a função existir.
+"""Testes do núcleo: mapeamento para JPEG, Dataset, transformações, rede e treino (CPU, dados sintéticos)."""
+import os
 
-Estes testes só checam o contrato (formas, tipos, faixas). Eles não dizem como fazer.
-"""
 import numpy as np
 import pandas as pd
 import pytest
 
-from mamografia import nucleo
-
 torch = pytest.importorskip("torch")
 
-
-def _ou_pula(f, *a, **kw):
-    try:
-        return f(*a, **kw)
-    except NotImplementedError as e:
-        pytest.skip(str(e))
+from mamografia import nucleo  # noqa: E402
+from mamografia.auditoria import carregar_descricoes  # noqa: E402
+from tests.sintetico import criar_kaggle_falso  # noqa: E402
 
 
 @pytest.fixture
-def df_imagens(tmp_path):
+def kaggle(tmp_path):
+    return criar_kaggle_falso(tmp_path / "kaggle", n_pacientes=20)
+
+
+@pytest.fixture
+def df_mapeado(kaggle):
+    df = carregar_descricoes(kaggle / "csv")
+    return nucleo.mapear_jpeg(df, kaggle)
+
+
+# ---------- mapear_jpeg ----------
+
+def test_mapear_jpeg_acha_um_arquivo_existente_por_linha(df_mapeado):
+    assert df_mapeado["caminho_jpeg"].notna().all()
+    assert all(os.path.exists(c) for c in df_mapeado["caminho_jpeg"])
+
+
+def test_mapear_jpeg_escolhe_o_recorte_e_nao_a_mascara(df_mapeado):
     from PIL import Image
 
-    linhas = []
-    for i in range(4):
-        caminho = tmp_path / f"img{i}.jpg"
-        Image.fromarray((np.random.rand(300, 200) * 255).astype("uint8")).save(caminho)
-        linhas.append({"caminho_jpeg": str(caminho), "rotulo": i % 2, "paciente": f"P_0000{i}"})
-    return pd.DataFrame(linhas)
+    for c in df_mapeado["caminho_jpeg"]:
+        valores = np.unique(np.asarray(Image.open(c).convert("L")))
+        assert len(valores) > 10, f"{c} parece máscara binária"
 
 
-def test_dataset_entrega_tensor_rotulo_e_paciente(df_imagens):
-    ds = _ou_pula(nucleo.RecorteMamografia, df_imagens, _ou_pula(nucleo.transformacoes, False))
-    assert len(ds) == 4
+def test_mapear_jpeg_usa_dicom_info_quando_existe(tmp_path):
+    raiz = criar_kaggle_falso(tmp_path / "k2", n_pacientes=10, com_dicom_info=True)
+    df = nucleo.mapear_jpeg(carregar_descricoes(raiz / "csv"), raiz)
+    assert df["caminho_jpeg"].str.endswith("2-1.jpg").all()
+
+
+def test_mapear_jpeg_imagem_inteira(kaggle):
+    df = nucleo.mapear_jpeg(carregar_descricoes(kaggle / "csv"), kaggle, coluna="image file path")
+    assert df["caminho_jpeg"].str.endswith("1-1.jpg").all()
+
+
+def test_mapear_jpeg_sem_arquivo_fica_vazio(kaggle):
+    df = carregar_descricoes(kaggle / "csv")
+    df.loc[0, "cropped image file path"] = "X/1/9.9.9.inexistente/000000.dcm"
+    out = nucleo.mapear_jpeg(df, kaggle)
+    assert pd.isna(out.loc[0, "caminho_jpeg"])
+    assert out["caminho_jpeg"].notna().sum() == len(df) - 1
+
+
+# ---------- Dataset e transformações ----------
+
+def test_dataset_entrega_tensor_rotulo_e_paciente(df_mapeado):
+    ds = nucleo.RecorteMamografia(df_mapeado, nucleo.transformacoes(False, tamanho=64))
+    assert len(ds) == len(df_mapeado)
     x, y, pac = ds[1]
-    assert isinstance(x, torch.Tensor) and x.shape == (3, 224, 224)
+    assert isinstance(x, torch.Tensor) and x.shape == (3, 64, 64)
     assert x.dtype == torch.float32
-    assert int(y) == 1 and pac == "P_00001"
+    assert float(y) == df_mapeado.iloc[1]["rotulo"]
+    assert pac == df_mapeado.iloc[1]["paciente"]
 
 
-def test_aumento_de_dados_so_no_treino(df_imagens):
-    t_val = _ou_pula(nucleo.transformacoes, False)
-    ds = _ou_pula(nucleo.RecorteMamografia, df_imagens, t_val)
-    assert torch.equal(ds[0][0], ds[0][0])  # validação é determinística
+def test_validacao_e_deterministica_e_treino_varia(df_mapeado):
+    ds_val = nucleo.RecorteMamografia(df_mapeado, nucleo.transformacoes(False, tamanho=64))
+    assert torch.equal(ds_val[0][0], ds_val[0][0])
+    torch.manual_seed(0)
+    ds_tr = nucleo.RecorteMamografia(df_mapeado, nucleo.transformacoes(True, tamanho=64))
+    assert any(not torch.equal(ds_tr[0][0], ds_tr[0][0]) for _ in range(10))
 
+
+# ---------- rede ----------
 
 def test_modelo_devolve_um_logit_por_imagem():
-    m = _ou_pula(nucleo.criar_modelo, pre_treinado=False)
-    m.eval()
+    m = nucleo.criar_modelo(pre_treinado=False).eval()
     with torch.no_grad():
-        assert m(torch.zeros(2, 3, 224, 224)).shape == (2, 1)
+        assert m(torch.zeros(2, 3, 64, 64)).shape == (2, 1)
 
 
-def test_avaliar_devolve_probabilidades(df_imagens):
-    m = _ou_pula(nucleo.criar_modelo, pre_treinado=False)
-    ds = _ou_pula(nucleo.RecorteMamografia, df_imagens, _ou_pula(nucleo.transformacoes, False))
-    dl = torch.utils.data.DataLoader(ds, batch_size=2)
-    y, p, pac = _ou_pula(nucleo.avaliar, m, dl, "cpu")
-    assert len(y) == len(p) == len(pac) == 4
+# ---------- treino ----------
+
+def _carregadores(df, tamanho=32, lote=8):
+    ds_tr = nucleo.RecorteMamografia(df, nucleo.transformacoes(False, tamanho))
+    ds_va = nucleo.RecorteMamografia(df, nucleo.transformacoes(False, tamanho))
+    dl = torch.utils.data.DataLoader
+    return dl(ds_tr, batch_size=lote, shuffle=True), dl(ds_va, batch_size=lote)
+
+
+def test_avaliar_devolve_probabilidades(df_mapeado):
+    m = nucleo.criar_modelo(pre_treinado=False)
+    _, dl = _carregadores(df_mapeado)
+    y, p, pac = nucleo.avaliar(m, dl, "cpu")
+    assert len(y) == len(p) == len(pac) == len(df_mapeado)
     assert np.all((p >= 0) & (p <= 1))
+    assert set(np.unique(y)) <= {0, 1}
+
+
+def test_treino_decora_poucas_imagens(df_mapeado):
+    # se a rede não consegue decorar 20 imagens, tem erro no laço
+    nucleo.semear(0)
+    m = nucleo.criar_modelo(pre_treinado=False)
+    dl_tr, _ = _carregadores(df_mapeado)
+    otim = torch.optim.Adam(m.parameters(), lr=1e-3)
+    perda = torch.nn.BCEWithLogitsLoss()
+    perdas = [nucleo.treinar_uma_epoca(m, dl_tr, otim, perda, "cpu") for _ in range(15)]
+    assert perdas[-1] < perdas[0] * 0.5
+
+
+def test_treinar_guarda_melhor_modelo_e_historico(df_mapeado, tmp_path):
+    nucleo.semear(0)
+    m = nucleo.criar_modelo(pre_treinado=False)
+    dl_tr, dl_va = _carregadores(df_mapeado)
+    caminho = tmp_path / "melhor.pt"
+    h = nucleo.treinar(m, dl_tr, dl_va, epocas=3, dispositivo="cpu", caminho_melhor=str(caminho), paciencia=5)
+    assert caminho.exists()
+    assert len(h["perda_treino"]) == len(h["auc_val"]) == 3
+    assert h["melhor_auc"] == max(h["auc_val"])
+    assert h["melhor_epoca"] == int(np.argmax(h["auc_val"])) + 1
+
+
+def test_parada_antecipada(df_mapeado, tmp_path):
+    nucleo.semear(0)
+    m = nucleo.criar_modelo(pre_treinado=False)
+    dl_tr, dl_va = _carregadores(df_mapeado)
+    h = nucleo.treinar(m, dl_tr, dl_va, epocas=50, dispositivo="cpu",
+                       caminho_melhor=str(tmp_path / "m.pt"), paciencia=1, lr=0.0)
+    # com lr=0 a AUC de validação não melhora: para logo depois da paciência
+    assert len(h["auc_val"]) <= 3
