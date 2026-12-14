@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# dados e imagens do CBIS-DDSM ficam fora do git (baixe pelo Kaggle/TCIA)
+dados/
+*.jpg
+*.dcm
+*.pt
+*.pth

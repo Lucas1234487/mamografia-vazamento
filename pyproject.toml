@@ -1,0 +1,10 @@
+[project]
+name = "mamografia"
+version = "0.1.0"
+description = "CBIS-DDSM: quanto o desempenho cai quando a avaliação separa por paciente"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pandas", "scikit-learn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
